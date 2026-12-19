@@ -2,23 +2,29 @@
 
 Salas donde cada jugador sube la foto de su esfera, todos votan del 1 al 10 y al final sale el **Top 10**.
 
-**Sin servidor ni cuentas:** todo se guarda de forma local en el navegador del administrador (IndexedDB).
+**Todo es local, en la misma red Wi‑Fi:** el administrador ejecuta un pequeño servidor en su computadora y los jugadores entran a su IP escaneando un QR. Sin internet, sin cuentas, sin servicios externos.
 
-- **Administrador**: abre la página, crea una contraseña la primera vez (queda solo en su navegador) y crea salas con un límite de jugadores. Comparte el QR o el enlace.
-- **Jugadores**: sin contraseña. Escanean el QR, escriben su nombre y suben su esfera. Si recargan, vuelven a su lugar.
-- Las partidas viven en el navegador del admin; los celulares de los jugadores se conectan directo a él (WebRTC, vía PeerJS).
+## Cómo jugar
 
-## Flujo
+1. **Administrador**: instala [Node.js](https://nodejs.org) (18+), descarga este repo (*Code → Download ZIP*) y en la carpeta ejecuta:
+   ```
+   node server.js
+   ```
+   (o doble clic en `iniciar.bat`). La consola muestra la **contraseña de admin** y la **dirección de red**.
+   Para fijar tu propia contraseña: `ADMIN_PASSWORD=miclave node server.js` (en PowerShell: `$env:ADMIN_PASSWORD="miclave"; node server.js`).
+2. El admin abre `http://localhost:3000`, entra con la contraseña, crea la sala (nombre + número de jugadores) y muestra el **QR**.
+3. Los **jugadores** (mismo Wi‑Fi) escanean el QR, escriben su nombre — sin contraseña — y suben su esfera.
+4. El admin **abre la votación**: cada jugador califica del 1 al 10 las esferas de los demás (no la propia).
+5. El admin **cierra** y todos ven el **Top 10** por promedio.
 
-1. Admin crea la sala → aparece QR y código.
-2. Jugadores entran y suben su esfera (*Subiendo esferas*).
-3. Admin abre la votación → cada jugador califica las esferas de los demás (no la propia).
-4. Admin cierra → todos ven el Top 10 por promedio.
+## Base de datos
 
-## Límites a tener en cuenta
+Cada partida es un archivo `data/<CÓDIGO>.json` en la computadora del admin. Se conservan si reinicias el servidor; eliminar una sala borra su archivo.
 
-- **El admin debe mantener la página abierta** mientras se juega. Si la cierra, los jugadores no pueden conectarse hasta que la vuelva a abrir (las partidas siguen guardadas).
-- Administra siempre desde el **mismo navegador y dispositivo**: ahí están los datos. Si borras los datos del sitio, se pierden las partidas.
-- La contraseña de admin protege solo la interfaz de ese navegador; no es seguridad de servidor.
-- Redes muy restrictivas (algunas redes móviles o de empresa) pueden impedir la conexión directa.
-- Se usa el servicio público gratuito de PeerJS solo para que los dispositivos se encuentren; las fotos y votos no se guardan allí.
+## Notas
+
+- Si la PC tiene varias redes (VPN, VirtualBox…), el QR trae un selector de IP: elige la del Wi‑Fi compartido.
+- Si los celulares no conectan, permite Node.js en el firewall de Windows (red privada) y revisa que el Wi‑Fi no tenga "aislamiento de clientes".
+- El tráfico es HTTP dentro de tu red local, sin cifrar; úsalo en una red de confianza.
+- Pruebas manuales de la API: ver `tests/flow.js` (`node tests/flow.js`).
+- GitHub Pages solo muestra las instrucciones; el juego necesita el servidor local.

@@ -1,182 +1,82 @@
-import Peer from "https://esm.sh/peerjs@1.5.4";
-import QRCode from "https://esm.sh/qrcode@1.5.4";
-
-/* Arquitectura: sin servidor propio.
-   - El navegador del ADMIN es el anfitrión: guarda todas las partidas en IndexedDB (local).
-   - Los JUGADORES se conectan directo a ese navegador (WebRTC vía PeerJS) usando el código/QR. */
-
+/* Cliente de Esfera Rooms. Habla con server.js (servidor local del administrador). */
 const $app = document.getElementById("app");
 const $who = document.getElementById("who");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const STATUS = { open: "Subiendo esferas", voting: "Votación", closed: "Finalizada" };
 const IMG_OK = (s) => typeof s === "string" && s.startsWith("data:image/jpeg;base64,") && s.length < 400000;
-const PID = (code) => "esfera-rooms-" + code;
-const base = () => location.origin + location.pathname;
-const uuid = () => crypto.randomUUID();
+const byId = (id) => document.getElementById(id);
 
 function toast(msg, err) {
-  const t = document.getElementById("toast");
+  const t = byId("toast");
   t.textContent = msg; t.className = "show" + (err ? " err" : "");
   clearTimeout(toast.t); toast.t = setTimeout(() => (t.className = ""), 3500);
 }
 
-/* ================= Base de datos local (IndexedDB) ================= */
-const dbp = new Promise((res, rej) => {
-  const r = indexedDB.open("esfera-rooms", 1);
-  r.onupgradeneeded = () => r.result.createObjectStore("rooms", { keyPath: "code" });
-  r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
-});
-const tx = (mode, fn) => dbp.then((db) => new Promise((res, rej) => {
-  const t = db.transaction("rooms", mode); const rq = fn(t.objectStore("rooms"));
-  t.oncomplete = () => res(rq?.result); t.onerror = () => rej(t.error);
-}));
-const getRoom = (c) => tx("readonly", (s) => s.get(c));
-const allRooms = () => tx("readonly", (s) => s.getAll());
-const putRoom = (r) => tx("readwrite", (s) => s.put(r));
-const delRoom = (c) => tx("readwrite", (s) => s.delete(c));
+let timer = null;
+const stopPoll = () => { clearInterval(timer); timer = null; };
+const poll = (fn, ms = 3000) => { stopPoll(); fn(); timer = setInterval(() => { if (!document.hidden) fn(); }, ms); };
 
-/* ================= Lógica de la partida (anfitrión) ================= */
-const photoList = (room) => Object.entries(room.photos).map(([pid, p]) => ({ pid, id: p.id, img: p.img, name: room.players[pid]?.name }));
-
-function top10(room) {
-  return photoList(room).map((p) => {
-    const sc = Object.values(room.votes).map((v) => v[p.id]).filter((x) => x);
-    return { name: p.name, img: p.img, votes: sc.length, avg: sc.length ? Math.round((sc.reduce((a, b) => a + b, 0) / sc.length) * 100) / 100 : 0 };
-  }).sort((a, b) => b.avg - a.avg || b.votes - a.votes).slice(0, 10);
+async function api(path, { method = "GET", body, headers = {} } = {}) {
+  const r = await fetch(path, { method, headers: { "content-type": "application/json", ...headers }, body: body ? JSON.stringify(body) : undefined });
+  let data = null; try { data = await r.json(); } catch {}
+  if (!r.ok) { const e = new Error(data?.error || "Error " + r.status); e.status = r.status; throw e; }
+  return data;
 }
 
-function stateFor(room, pid) {
-  const mine = room.photos[pid];
-  return {
-    t: "state", name: room.name, status: room.status, max: room.max,
-    count: Object.keys(room.players).length, uploaded: Object.keys(room.photos).length,
-    me: room.players[pid]?.name, mine: mine?.img || null,
-    others: room.status === "voting" ? photoList(room).filter((p) => p.pid !== pid).map((p) => ({ id: p.id, img: p.img, score: room.votes[pid]?.[p.id] || 0 })) : null,
-    results: room.status === "closed" ? top10(room) : null,
-  };
-}
+let server = null; // { ips, port } del ping
 
-const hosts = {};           // code -> { peer, conns:Set<{c,pid}> }
-const queues = {};          // serializa cambios por sala
-let onHostChange = null;    // la vista del admin se refresca
-
-function startHost(code) {
-  if (hosts[code]) return;
-  const h = hosts[code] = { conns: new Set(), error: null };
-  h.peer = new Peer(PID(code));
-  h.peer.on("error", (e) => { h.error = e.type; if (e.type === "unavailable-id") toast("Esa sala ya está abierta en otra pestaña", true); onHostChange?.(); });
-  h.peer.on("open", () => onHostChange?.());
-  h.peer.on("connection", (c) => {
-    const ref = { c, pid: null }; h.conns.add(ref);
-    c.on("data", (m) => { queues[code] = (queues[code] || Promise.resolve()).then(() => handle(code, ref, m)).catch(() => {}); });
-    c.on("close", () => h.conns.delete(ref));
-  });
-}
-function stopHost(code) { hosts[code]?.peer.destroy(); delete hosts[code]; }
-
-async function broadcast(code, room) {
-  for (const r of hosts[code]?.conns || []) if (r.pid && r.c.open) r.c.send(stateFor(room, r.pid));
-  onHostChange?.();
-}
-
-async function handle(code, ref, m) {
-  const room = await getRoom(code);
-  const send = (x) => ref.c.open && ref.c.send(x);
-  const err = (msg) => send({ t: "err", msg });
-  if (!room || !m || typeof m !== "object") return err("Sala no disponible");
-  const pid = m.pid;
-  if (typeof pid !== "string" || !/^[0-9a-f-]{36}$/.test(pid)) return err("Identificador no válido");
-  ref.pid = pid;
-
-  if (m.t === "join") {
-    if (!room.players[pid]) {
-      const name = String(m.name || "").trim().slice(0, 40);
-      if (!name) return err("Pon tu nombre");
-      if (room.status !== "open") return err("La sala ya no acepta jugadores");
-      if (Object.keys(room.players).length >= room.max) return err("La sala está llena");
-      room.players[pid] = { name };
-      await putRoom(room); return broadcast(code, room);
-    }
-    return send(stateFor(room, pid));
-  }
-  if (!room.players[pid]) return err("No estás en esta sala");
-
-  if (m.t === "photo") {
-    if (room.status !== "open") return err("Ya no se pueden subir esferas");
-    if (!IMG_OK(m.img)) return err("Imagen no válida");
-    room.photos[pid] = { id: uuid(), img: m.img };
-    await putRoom(room); return broadcast(code, room);
-  }
-  if (m.t === "vote") {
-    const s = m.score;
-    if (room.status !== "voting") return err("La votación no está abierta");
-    const target = photoList(room).find((p) => p.id === m.photoId);
-    if (!target || target.pid === pid) return err("No puedes votar esa foto");
-    if (!Number.isInteger(s) || s < 1 || s > 10) return err("Calificación no válida");
-    (room.votes[pid] ||= {})[target.id] = s;
-    await putRoom(room); return send({ t: "voted", photoId: target.id, score: s });
-  }
-  if (m.t === "state") return send(stateFor(room, pid));
-}
-
-/* ================= Cliente (jugador) ================= */
-let player = null;   // { pid, name, code } guardado en localStorage
-let link = null;     // { peer, c }
+/* ================= Jugador ================= */
+let player = (() => { try { return JSON.parse(localStorage.getItem("esfera-player")); } catch { return null; } })();
 let pstate = null;
-let retry = null;
+const pApi = (p, o = {}) => api(`api/rooms/${player.code}/${p}`, { ...o, headers: { "x-pid": player.pid } });
 
-const loadPlayer = () => { try { return JSON.parse(localStorage.getItem("esfera-player")); } catch { return null; } };
-const savePlayer = () => localStorage.setItem("esfera-player", JSON.stringify(player));
+function leave(ask) {
+  if (ask && !confirm("¿Salir de la sala? Perderás tu lugar en esta partida.")) return;
+  stopPoll(); localStorage.removeItem("esfera-player"); player = null; pstate = null;
+  history.replaceState(null, "", location.pathname); viewJoin();
+}
 
-function disconnect() { clearTimeout(retry); link?.peer.destroy(); link = null; }
-
-function connect() {
-  disconnect();
-  const peer = new Peer(); link = { peer, c: null };
-  let opened = false;
-  const fail = (msg) => {
-    if (link?.peer !== peer) return;
-    if (!opened) { viewPlayerMsg(msg); }
-    peer.destroy(); link = null;
-    retry = setTimeout(connect, 4000);
+function viewJoin() {
+  stopPoll(); $who.innerHTML = "";
+  const pre = (new URLSearchParams(location.search).get("room") || "").toUpperCase();
+  $app.innerHTML = `<div class="card"><h2>Entrar a una sala</h2>
+    <p class="mut">Sin contraseña: escribe tu nombre y el código (o escanea el QR del administrador).</p>
+    <input id="name" placeholder="Tu nombre" maxlength="40" autocomplete="nickname">
+    <input id="code" placeholder="Código de sala" maxlength="6" value="${esc(pre)}" style="text-transform:uppercase">
+    <button id="go">Entrar</button>
+    <p class="mut"><a class="link" id="adm">Soy administrador</a></p></div>`;
+  byId("adm").onclick = viewAdminLogin;
+  byId("go").onclick = async (e) => {
+    const name = byId("name").value.trim(), code = byId("code").value.trim().toUpperCase();
+    if (!name || !code) return toast("Pon tu nombre y el código", true);
+    e.target.disabled = true;
+    try {
+      const r = await api("api/join", { method: "POST", body: { name, code } });
+      player = { pid: r.pid, code: r.code, name }; localStorage.setItem("esfera-player", JSON.stringify(player));
+      startPlayer();
+    } catch (x) { e.target.disabled = false; toast(x.message, true); }
   };
-  const timer = setTimeout(() => fail("No se encontró la sala. El administrador debe tener la página abierta. Reintentando…"), 12000);
-  peer.on("error", () => { clearTimeout(timer); fail("Sin conexión con la sala. Reintentando…"); });
-  peer.on("open", () => {
-    const c = peer.connect(PID(player.code), { reliable: true }); link.c = c;
-    c.on("open", () => { opened = true; clearTimeout(timer); c.send({ t: "join", pid: player.pid, name: player.name }); });
-    c.on("data", onPlayerMsg);
-    c.on("close", () => { if (link?.peer === peer) { viewPlayerMsg("Conexión perdida. Reconectando…"); fail("Conexión perdida. Reconectando…"); } });
+}
+
+function startPlayer() {
+  $who.innerHTML = `${esc(player.name)} <button class="ghost" id="out">Salir</button>`;
+  byId("out").onclick = () => leave(true);
+  pstate = null;
+  poll(async () => {
+    try {
+      const s = await pApi(`state${pstate ? "?rev=" + pstate.rev : ""}`);
+      if (s.same) return;
+      pstate = s; viewPlayer();
+    } catch (x) {
+      if (x.status === 403 || x.status === 404) { toast("La sala ya no existe", true); return leave(false); }
+      if (!pstate) $app.innerHTML = `<div class="card"><h2>Conectando…</h2><p class="mut">Sin conexión con el servidor del administrador. Reintentando…</p></div>`;
+    }
   });
 }
-const sendHost = (m) => link?.c?.open ? link.c.send({ ...m, pid: player.pid }) : toast("Sin conexión con la sala", true);
-
-function onPlayerMsg(m) {
-  if (m.t === "err") {
-    toast(m.msg, true);
-    if (!pstate) { localStorage.removeItem("esfera-player"); player = null; disconnect(); viewJoin(); }
-    return;
-  }
-  if (m.t === "voted") {
-    const o = pstate?.others?.find((x) => x.id === m.photoId); if (o) o.score = m.score;
-    document.querySelectorAll(`.score[data-p="${CSS.escape(m.photoId)}"] button`).forEach((b) => b.classList.toggle("on", +b.dataset.s === m.score));
-    const el = document.getElementById("voted"); if (el) el.textContent = pstate.others.filter((x) => x.score).length;
-    return;
-  }
-  if (m.t === "state") { pstate = m; viewPlayer(); }
-}
-
-function viewPlayerMsg(msg) {
-  headerPlayer();
-  if (pstate) return toast(msg, true);
-  $app.innerHTML = `<div class="card"><h2>Conectando…</h2><p class="mut">${esc(msg)}</p><button class="ghost" id="leave">Salir</button></div>`;
-  document.getElementById("leave").onclick = leave;
-}
-function leave() { localStorage.removeItem("esfera-player"); player = null; pstate = null; disconnect(); history.replaceState(null, "", base()); viewJoin(); }
-function headerPlayer() { $who.innerHTML = player ? `${esc(player.name)} <button class="ghost" id="out">Salir</button>` : ""; document.getElementById("out")?.addEventListener("click", () => confirm("¿Salir de la sala? Perderás tu lugar en esta partida.") && leave()); }
 
 function viewPlayer() {
-  headerPlayer(); const s = pstate;
+  const s = pstate;
+  if (byId("file")?.files?.length) return;
   let h = `<div class="card"><h2>${esc(s.name)} <span class="badge ${s.status}">${STATUS[s.status]}</span></h2><div class="mut">${s.count}/${s.max} jugadores · ${s.uploaded} esferas subidas</div></div>`;
   if (s.status === "open") {
     h += `<div class="card"><h2>Tu esfera</h2>${IMG_OK(s.mine) ? `<div class="photo" style="max-width:260px"><img src="${s.mine}" alt=""></div><p class="mut">Puedes reemplazarla mientras la sala esté abierta.</p>` : `<p class="mut">Sube la foto de tu esfera.</p>`}
@@ -187,16 +87,27 @@ function viewPlayer() {
       <div class="photo"><img loading="lazy" src="${p.img}" alt=""><div class="b"><div class="score" data-p="${esc(p.id)}">${[1,2,3,4,5,6,7,8,9,10].map((n) => `<button class="${p.score === n ? "on" : ""}" data-s="${n}">${n}</button>`).join("")}</div></div></div>`).join("")}</div></div>`;
   } else h += resultsHtml(s.results);
   $app.innerHTML = h;
-  document.getElementById("file")?.addEventListener("change", async (e) => {
+
+  byId("file")?.addEventListener("change", async (e) => {
     const f = e.target.files[0]; if (!f) return;
-    try { sendHost({ t: "photo", img: await shrink(f) }); toast("Subiendo esfera…"); } catch (x) { toast(x.message, true); }
+    try {
+      toast("Subiendo esfera…");
+      pstate = await pApi("photo", { method: "POST", body: { img: await shrink(f) } });
+      viewPlayer(); toast("¡Esfera subida!");
+    } catch (x) { toast(x.message, true); e.target.value = ""; }
   });
-  $app.querySelectorAll(".score").forEach((box) => box.addEventListener("click", (e) => {
-    const sc = parseInt(e.target.dataset.s, 10); if (sc) sendHost({ t: "vote", photoId: box.dataset.p, score: sc });
+  $app.querySelectorAll(".score").forEach((box) => box.addEventListener("click", async (e) => {
+    const sc = parseInt(e.target.dataset.s, 10); if (!sc) return;
+    try {
+      const r = await pApi("vote", { method: "POST", body: { photoId: box.dataset.p, score: sc } });
+      const o = pstate.others.find((x) => x.id === r.photoId); if (o) o.score = r.score;
+      box.querySelectorAll("button").forEach((b) => b.classList.toggle("on", +b.dataset.s === r.score));
+      byId("voted").textContent = pstate.others.filter((x) => x.score).length;
+    } catch (x) { toast(x.message, true); }
   }));
 }
 
-const resultsHtml = (top) => `<div class="card"><h2>🏆 Top 10</h2>${(top || []).map((r, i) => `
+const resultsHtml = (top, title = "🏆 Top 10") => `<div class="card"><h2>${title}</h2>${(top || []).map((r, i) => `
   <div class="rank"><div class="n">${i + 1}</div>${IMG_OK(r.img) ? `<img src="${r.img}" alt="">` : ""}<div><b>${esc(r.name)}</b><div class="mut">${r.avg || "—"} promedio · ${r.votes} votos</div></div></div>`).join("") || `<p class="mut">Sin votos.</p>`}</div>`;
 
 function shrink(file, max = 640) {
@@ -216,107 +127,98 @@ function shrink(file, max = 640) {
   });
 }
 
-/* ================= Entrada ================= */
-function viewJoin() {
-  onHostChange = null; $who.innerHTML = "";
-  const pre = (new URLSearchParams(location.search).get("room") || "").toUpperCase();
-  $app.innerHTML = `<div class="card"><h2>Entrar a una sala</h2>
-    <p class="mut">Sin contraseña: escribe tu nombre y el código (o escanea el QR del administrador).</p>
-    <input id="name" placeholder="Tu nombre" maxlength="40" autocomplete="nickname">
-    <input id="code" placeholder="Código de sala" maxlength="8" value="${esc(pre)}" style="text-transform:uppercase">
-    <button id="go">Entrar</button>
-    <p class="mut"><a class="link" id="adm">Soy administrador</a></p></div>`;
-  document.getElementById("adm").onclick = viewAdminLogin;
-  document.getElementById("go").onclick = () => {
-    const name = document.getElementById("name").value.trim(), code = document.getElementById("code").value.trim().toUpperCase();
-    if (!name || !code) return toast("Pon tu nombre y el código", true);
-    player = { pid: uuid(), name, code }; savePlayer(); pstate = null;
-    viewPlayerMsg("Buscando la sala…"); connect();
-  };
-}
-
 /* ================= Administrador ================= */
-const sha = async (s) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)))].map((b) => b.toString(16).padStart(2, "0")).join("");
-const adminRec = () => { try { return JSON.parse(localStorage.getItem("esfera-admin")); } catch { return null; } };
+const aApi = (p, o = {}) => api(p, { ...o, headers: { "x-admin": sessionStorage.getItem("esfera-admin") || "" } });
 
 function viewAdminLogin() {
-  const rec = adminRec();
+  stopPoll();
   $app.innerHTML = `<div class="card"><h2>Administrador</h2>
-    <p class="mut">${rec ? "Escribe tu contraseña." : "Primera vez: crea una contraseña de administrador (se guarda solo en este navegador)."}</p>
-    <input id="pw" type="password" placeholder="Contraseña" autocomplete="${rec ? "current-password" : "new-password"}">
-    <button id="go">${rec ? "Entrar" : "Crear y entrar"}</button>
+    <p class="mut">Usa la contraseña que aparece en la consola donde iniciaste el servidor.</p>
+    <input id="pw" type="password" placeholder="Contraseña" autocomplete="current-password">
+    <button id="go">Entrar</button>
     <p class="mut"><a class="link" id="back">← Volver</a></p></div>`;
-  document.getElementById("back").onclick = viewJoin;
-  document.getElementById("go").onclick = async () => {
-    const pw = document.getElementById("pw").value;
-    if (pw.length < 4) return toast("Mínimo 4 caracteres", true);
-    if (rec) { if ((await sha(rec.salt + pw)) !== rec.hash) return toast("Contraseña incorrecta", true); }
-    else { const salt = uuid(); localStorage.setItem("esfera-admin", JSON.stringify({ salt, hash: await sha(salt + pw) })); }
-    sessionStorage.setItem("esfera-admin-on", "1");
-    navigator.storage?.persist?.();
-    viewAdmin();
+  byId("back").onclick = viewJoin;
+  byId("go").onclick = async () => {
+    try {
+      const r = await api("api/admin/login", { method: "POST", body: { password: byId("pw").value } });
+      sessionStorage.setItem("esfera-admin", r.token); viewAdmin();
+    } catch (x) { toast(x.message, true); }
   };
 }
 
-function headerAdmin() { $who.innerHTML = `Administrador <button class="ghost" id="out">Salir</button>`; document.getElementById("out").onclick = () => { sessionStorage.removeItem("esfera-admin-on"); Object.keys(hosts).forEach(stopHost); viewJoin(); }; }
+function adminHeader() {
+  $who.innerHTML = `Administrador <button class="ghost" id="out">Salir</button>`;
+  byId("out").onclick = () => { sessionStorage.removeItem("esfera-admin"); viewJoin(); };
+}
+const onAuthFail = (x) => { if (x.status === 401) { sessionStorage.removeItem("esfera-admin"); viewAdminLogin(); } else toast(x.message, true); };
 
-async function viewAdmin() {
-  headerAdmin();
-  const render = async () => {
-    const rooms = (await allRooms()).sort((a, b) => b.created - a.created);
-    rooms.filter((r) => r.status !== "closed").forEach((r) => startHost(r.code));
-    $app.innerHTML = `<div class="card"><h2>Crear sala</h2><div class="row"><input id="rn" placeholder="Nombre de la sala" maxlength="60"><input id="mp" type="number" min="2" max="200" value="10" title="Número de jugadores"><button id="mk">Crear</button></div></div>
-      <div class="card"><h2>Salas</h2>${rooms.map((r) => `<div class="row"><div><b>${esc(r.name)}</b> <span class="badge ${r.status}">${STATUS[r.status]}</span><div class="mut">Código <span class="code">${esc(r.code)}</span> · ${Object.keys(r.players).length}/${r.max} jugadores</div></div><button data-r="${r.code}">Administrar</button></div>`).join("") || `<p class="mut">Crea la primera sala.</p>`}
-      <p class="mut">Las partidas se guardan en este navegador. Mantén esta página abierta mientras se juega.</p></div>`;
-    $app.querySelectorAll("[data-r]").forEach((b) => (b.onclick = () => viewHostRoom(b.dataset.r)));
-    document.getElementById("mk").onclick = async () => {
-      const name = document.getElementById("rn").value.trim(), n = parseInt(document.getElementById("mp").value, 10);
-      if (!name || !(n >= 2 && n <= 200)) return toast("Nombre y jugadores (2–200)", true);
-      const code = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => "ABCDEFGHJKMNPQRSTUVWXYZ23456789"[b % 31]).join("");
-      await putRoom({ code, name, max: n, status: "open", created: Date.now(), players: {}, photos: {}, votes: {} });
-      viewHostRoom(code);
-    };
+function viewAdmin() {
+  adminHeader();
+  $app.innerHTML = `<div class="card"><h2>Crear sala</h2><div class="row"><input id="rn" placeholder="Nombre de la sala" maxlength="60"><input id="mp" type="number" min="2" max="200" value="10" title="Número de jugadores"><button id="mk">Crear</button></div></div>
+    <div class="card"><h2>Salas</h2><div id="list"></div><p class="mut">Las partidas se guardan en la carpeta <code>data/</code> de esta computadora.</p></div>`;
+  byId("mk").onclick = async () => {
+    try { const r = await aApi("api/admin/rooms", { method: "POST", body: { name: byId("rn").value, max: byId("mp").value } }); viewHostRoom(r.code); } catch (x) { onAuthFail(x); }
   };
-  onHostChange = null; await render();
+  poll(async () => {
+    try {
+      const rooms = await aApi("api/admin/rooms");
+      byId("list").innerHTML = rooms.map((r) => `<div class="row"><div><b>${esc(r.name)}</b> <span class="badge ${r.status}">${STATUS[r.status]}</span><div class="mut">Código <span class="code">${esc(r.code)}</span> · ${r.count}/${r.max} jugadores</div></div><button data-r="${r.code}">Administrar</button></div>`).join("") || `<p class="mut">Crea la primera sala.</p>`;
+      byId("list").querySelectorAll("[data-r]").forEach((b) => (b.onclick = () => viewHostRoom(b.dataset.r)));
+    } catch (x) { onAuthFail(x); }
+  });
 }
 
-async function viewHostRoom(code) {
-  headerAdmin(); startHost(code);
-  const url = `${base()}?room=${code}`;
-  const render = async () => {
-    const room = await getRoom(code); if (!room) return viewAdmin();
-    const next = { open: ["voting", "Abrir votación"], voting: ["closed", "Cerrar y mostrar ganadores"] }[room.status];
-    const online = hosts[code]?.peer?.open, h = hosts[code];
-    const photos = photoList(room);
-    $app.innerHTML = `<div class="card"><div class="row"><div><h2>${esc(room.name)} <span class="badge ${room.status}">${STATUS[room.status]}</span></h2>
-        <div class="mut">${Object.keys(room.players).length}/${room.max} jugadores · ${photos.length} esferas · ${online ? "🟢 en línea" : h?.error ? "🔴 " + esc(h.error) : "🟡 conectando…"}</div></div><button class="ghost" id="home">← Salas</button></div></div>
-      ${room.status !== "closed" ? `<div class="card"><h2>Invitar jugadores</h2><div class="row"><canvas id="qr" style="flex:0 0 auto"></canvas><div><div>Código <span class="code">${esc(code)}</span></div><p class="mut" style="word-break:break-all">${esc(url)}</p><button class="ghost" id="cp">Copiar enlace</button></div></div></div>` : ""}
-      <div class="card"><div class="row">${next ? `<button id="adv">${next[1]}</button>` : `<span class="mut">Sala finalizada</span>`}<button class="ghost" id="del">Eliminar sala</button></div></div>
-      ${room.status !== "open" ? resultsHtml(top10(room)).replace("Top 10", room.status === "closed" ? "Top 10" : "Top 10 (parcial)") : ""}
-      <div class="card"><h2>Jugadores</h2>${Object.entries(room.players).map(([pid, p]) => `<div class="row"><span>${esc(p.name)}</span><span class="mut">${room.photos[pid] ? "✅ esfera subida" : "⏳ sin esfera"}</span></div>`).join("") || `<p class="mut">Nadie ha entrado aún.</p>`}</div>
-      ${photos.length ? `<div class="card"><h2>Esferas</h2><div class="grid">${photos.map((p) => `<div class="photo"><img loading="lazy" src="${p.img}" alt=""><div class="b">${esc(p.name)}</div></div>`).join("")}</div></div>` : ""}`;
-    document.getElementById("home").onclick = viewAdmin;
-    const qr = document.getElementById("qr"); if (qr) QRCode.toCanvas(qr, url, { width: 180, margin: 1 });
-    document.getElementById("cp")?.addEventListener("click", () => navigator.clipboard.writeText(url).then(() => toast("Enlace copiado")));
-    document.getElementById("adv")?.addEventListener("click", async () => {
-      if (room.status === "voting" && !confirm("¿Cerrar la votación y mostrar ganadores?")) return;
-      room.status = next[0]; await putRoom(room);
-      await broadcast(code, room); if (room.status === "closed") stopHost(code), setTimeout(render, 0);
+function viewHostRoom(code) {
+  adminHeader();
+  let chosenIp = null, lastSig = "";
+  const joinUrl = () => `http://${chosenIp || server.ips[0] || location.hostname}:${server.port}/?room=${code}`;
+  poll(async () => {
+    let r; try { r = await aApi(`api/admin/rooms/${code}`); } catch (x) { return x.status === 404 ? viewAdmin() : onAuthFail(x); }
+    const url = joinUrl();
+    const sig = JSON.stringify([r, url]); if (sig === lastSig) return; lastSig = sig;
+    const next = { open: "Abrir votación", voting: "Cerrar y mostrar ganadores" }[r.status];
+    let qrImg = ""; if (r.status !== "closed" && window.qrcode) { const q = window.qrcode(0, "M"); q.addData(url); q.make(); qrImg = q.createDataURL(6, 2); }
+    $app.innerHTML = `<div class="card"><div class="row"><div><h2>${esc(r.name)} <span class="badge ${r.status}">${STATUS[r.status]}</span></h2>
+        <div class="mut">${r.count}/${r.max} jugadores · ${r.uploaded} esferas</div></div><button class="ghost" id="home">← Salas</button></div></div>
+      ${r.status !== "closed" ? `<div class="card"><h2>Invitar jugadores</h2><div class="row"><img src="${qrImg}" alt="QR" width="180" height="180" style="flex:0 0 auto;background:#fff;border-radius:8px"><div><div>Código <span class="code">${esc(code)}</span></div>
+        <p class="mut" style="word-break:break-all">${esc(url)}</p>
+        ${server.ips.length > 1 ? `<select id="ip">${server.ips.map((i) => `<option ${i === (chosenIp || server.ips[0]) ? "selected" : ""}>${esc(i)}</option>`).join("")}</select>` : ""}
+        <p class="mut">Los jugadores deben estar en la misma red Wi‑Fi que esta computadora.</p>
+        <button class="ghost" id="cp">Copiar enlace</button></div></div></div>` : ""}
+      <div class="card"><div class="row">${next ? `<button id="adv">${next}</button>` : `<span class="mut">Sala finalizada</span>`}<button class="ghost" id="del">Eliminar sala</button></div></div>
+      ${r.status !== "open" ? resultsHtml(r.top, r.status === "closed" ? "🏆 Top 10" : "Top 10 (parcial)") : ""}
+      <div class="card"><h2>Jugadores</h2>${r.players.map((p) => `<div class="row"><span>${esc(p.name)}</span><span class="mut">${p.hasPhoto ? "✅ esfera subida" : "⏳ sin esfera"}</span></div>`).join("") || `<p class="mut">Nadie ha entrado aún.</p>`}</div>
+      ${r.photos.length ? `<div class="card"><h2>Esferas</h2><div class="grid">${r.photos.filter((p) => IMG_OK(p.img)).map((p) => `<div class="photo"><img loading="lazy" src="${p.img}" alt=""><div class="b">${esc(p.name)}</div></div>`).join("")}</div></div>` : ""}`;
+    byId("home").onclick = viewAdmin;
+    byId("ip")?.addEventListener("change", (e) => { chosenIp = e.target.value; lastSig = ""; });
+    byId("cp")?.addEventListener("click", () => navigator.clipboard?.writeText(url).then(() => toast("Enlace copiado"), () => toast("Copia el enlace a mano", true)));
+    byId("adv")?.addEventListener("click", async () => {
+      if (r.status === "voting" && !confirm("¿Cerrar la votación y mostrar ganadores?")) return;
+      try { await aApi(`api/admin/rooms/${code}/advance`, { method: "POST" }); lastSig = ""; } catch (x) { onAuthFail(x); }
     });
-    document.getElementById("del").onclick = async () => {
+    byId("del").onclick = async () => {
       if (!confirm("¿Eliminar la sala y todo su contenido? No se puede deshacer.")) return;
-      for (const r of hosts[code]?.conns || []) r.c.close();
-      stopHost(code); await delRoom(code); viewAdmin();
+      try { await aApi(`api/admin/rooms/${code}`, { method: "DELETE" }); viewAdmin(); } catch (x) { onAuthFail(x); }
     };
-  };
-  onHostChange = render; await render();
+  });
 }
 
 /* ================= Arranque ================= */
+function viewNoServer() {
+  $app.innerHTML = `<div class="card"><h2>Esfera Rooms funciona en red local</h2>
+    <p>Esta página (GitHub Pages) solo es la vitrina del proyecto. Para jugar:</p>
+    <ol>
+      <li>El administrador instala <a class="link" href="https://nodejs.org" rel="noopener">Node.js</a> y descarga el proyecto del repositorio (<b>Code → Download ZIP</b>).</li>
+      <li>En la carpeta, ejecuta <code>node server.js</code> (o doble clic en <code>iniciar.bat</code>).</li>
+      <li>La consola muestra la <b>contraseña de admin</b> y la <b>dirección de red</b> (ej. <code>http://192.168.1.20:3000</code>).</li>
+      <li>El admin abre <code>http://localhost:3000</code>, crea la sala y muestra el QR. Los jugadores, en el mismo Wi‑Fi, escanean y entran con su nombre.</li>
+    </ol></div>`;
+}
+
 (async () => {
-  const saved = loadPlayer();
+  try { server = await api("api/ping"); if (!server?.ok) throw 0; } catch { return viewNoServer(); }
   const roomParam = (new URLSearchParams(location.search).get("room") || "").toUpperCase();
-  if (sessionStorage.getItem("esfera-admin-on") && adminRec() && !roomParam) return viewAdmin();
-  if (saved && (!roomParam || roomParam === saved.code)) { player = saved; viewPlayerMsg("Reconectando…"); return connect(); }
+  if (sessionStorage.getItem("esfera-admin") && !roomParam) return viewAdmin();
+  if (player && (!roomParam || roomParam === player.code)) return startPlayer();
   viewJoin();
 })();
