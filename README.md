@@ -2,28 +2,23 @@
 
 Salas donde cada jugador sube la foto de su esfera, todos votan del 1 al 10 y al final sale el **Top 10**.
 
-- **Jugadores**: sin contraseña. Escanean el QR (o escriben el código), ponen su nombre y listo.
-- **Administrador**: correo + contraseña. Crea salas (con límite de jugadores), comparte el QR, abre la votación y cierra para mostrar ganadores.
-- Sitio estático en GitHub Pages + backend en Supabase (auth, base de datos, almacenamiento).
+**Sin servidor ni cuentas:** todo se guarda de forma local en el navegador del administrador (IndexedDB).
 
-## Configuración (una sola vez)
-
-1. Crea un proyecto en [supabase.com](https://supabase.com).
-2. **Authentication → Sign In / Providers**: activa **Allow anonymous sign-ins** (así entran los jugadores sin contraseña).
-3. **SQL Editor**: pega y ejecuta todo `supabase.sql`.
-4. **Authentication → Users → Add user**: crea tu cuenta de administrador (correo + contraseña, marca *Auto Confirm*). Luego en el SQL Editor:
-   ```sql
-   update profiles set is_admin = true where id = (select id from auth.users where email = 'TU_CORREO');
-   ```
-5. **Settings → API**: copia *Project URL* y la clave *anon public* en `config.js`. (Nunca la `service_role`.)
-6. Commit y push; GitHub Pages publica solo.
-7. **Authentication → URL Configuration**: pon la URL de tu página como *Site URL*.
+- **Administrador**: abre la página, crea una contraseña la primera vez (queda solo en su navegador) y crea salas con un límite de jugadores. Comparte el QR o el enlace.
+- **Jugadores**: sin contraseña. Escanean el QR, escriben su nombre y suben su esfera. Si recargan, vuelven a su lugar.
+- Las partidas viven en el navegador del admin; los celulares de los jugadores se conectan directo a él (WebRTC, vía PeerJS).
 
 ## Flujo
 
-1. Admin crea la sala (nombre + número de jugadores) → aparece QR y código.
-2. Jugadores entran y suben su esfera (fase *Subiendo esferas*).
+1. Admin crea la sala → aparece QR y código.
+2. Jugadores entran y suben su esfera (*Subiendo esferas*).
 3. Admin abre la votación → cada jugador califica las esferas de los demás (no la propia).
 4. Admin cierra → todos ven el Top 10 por promedio.
 
-Seguridad: las reglas están en Postgres (RLS) — nadie puede votar su propia foto, votar fuera de fase ni ver resultados antes del cierre.
+## Límites a tener en cuenta
+
+- **El admin debe mantener la página abierta** mientras se juega. Si la cierra, los jugadores no pueden conectarse hasta que la vuelva a abrir (las partidas siguen guardadas).
+- Administra siempre desde el **mismo navegador y dispositivo**: ahí están los datos. Si borras los datos del sitio, se pierden las partidas.
+- La contraseña de admin protege solo la interfaz de ese navegador; no es seguridad de servidor.
+- Redes muy restrictivas (algunas redes móviles o de empresa) pueden impedir la conexión directa.
+- Se usa el servicio público gratuito de PeerJS solo para que los dispositivos se encuentren; las fotos y votos no se guardan allí.
