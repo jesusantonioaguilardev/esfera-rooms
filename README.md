@@ -17,6 +17,29 @@ Salas donde cada jugador sube la foto de su esfera, todos votan del 1 al 10 y al
 4. El admin **abre la votación**: cada jugador califica del 1 al 10 las esferas de los demás (no la propia).
 5. El admin **cierra** y todos ven el **Top 10** por promedio.
 
+## Usar solo tu teléfono (Android + punto de acceso)
+
+El teléfono hace de servidor y de Wi‑Fi a la vez; no hace falta computadora ni internet.
+
+1. Instala **Termux** desde [F-Droid](https://f-droid.org/packages/com.termux/) (la versión de Play Store está desactualizada).
+2. En Termux (necesitas internet solo esta vez):
+   ```
+   pkg update && pkg install nodejs git
+   git clone https://github.com/jesusantonioaguilardev/esfera-rooms
+   cd esfera-rooms
+   ```
+3. Activa el **punto de acceso Wi‑Fi** del teléfono y pide a los jugadores que se conecten a él.
+4. Inicia el servidor (`termux-wake-lock` evita que el sistema lo duerma):
+   ```
+   termux-wake-lock
+   node server.js
+   ```
+   Anota la **contraseña de admin** que imprime.
+5. En el navegador del mismo teléfono abre `http://localhost:3000`, entra como administrador y crea la sala. En el QR elige la IP del hotspot (normalmente **192.168.43.1**). Si es otra, arranca con `HOST_IP=la.ip node server.js`.
+6. Los jugadores escanean el QR con su cámara.
+
+Consejos: no cierres Termux (déjalo en segundo plano), desactiva el ahorro de batería para Termux y ten el teléfono cargando. En iPhone no hay una forma sencilla de correr Node; usa una computadora o un Android como servidor.
+
 ## Base de datos
 
 Cada partida es un archivo `data/<CÓDIGO>.json` en la computadora del admin. Se conservan si reinicias el servidor; eliminar una sala borra su archivo.
